@@ -1,6 +1,6 @@
 """
-YouTube -> Mic
-==============
+Digital Sound Board
+===================
 Paste a YouTube link, press Play, and the video's audio is mixed into your
 microphone so people in game voice chat hear it. Your real voice keeps going
 through at the same time, and you hear the video in your headphones too.
@@ -26,6 +26,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -33,10 +34,12 @@ import threading
 import time
 import tkinter as tk
 from ctypes import wintypes
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox
 
 import numpy as np
 import sounddevice as sd
+
+import widgets as W
 
 SR = 48000          # sample rate used everywhere inside the app
 CH = 2              # stereo
@@ -498,29 +501,39 @@ def default_device(kind):
 
 # ---------------------------------------------------------------- UI
 class App:
-    METER_W, METER_H = 330, 18
+    LEFT_W = 4 * (W.PadGrid.PAD_W + W.PadGrid.GAP)
+    RIGHT_W = 340
 
     def __init__(self, root):
         self.root = root
-        root.title("YouTube → Mic")
+        root.title("Digital Sound Board")
         root.resizable(False, False)
+        W.init(root)
         # other threads post (kind, *data) here; _tick handles them on the UI thread
         self.events = queue.Queue()
-        self.status = tk.StringVar(value="Paste a YouTube link and press Play")
+        self.status = tk.StringVar()
         self.engine = Engine(lambda s: self.events.put(("status", s)))
         self.settings = self._load_settings()
         self.links = [dict(name=l["name"], url=l["url"], key=l.get("key", ""))
                       for l in self.settings.get("links", [])]
+        self.ticks = 0
 
-        outer = ttk.Frame(root, padding=10)
-        outer.grid()
-        self._build_player(outer)
-        self._build_links(outer)
-        self._build_voice(outer)
-        self._build_devices(outer)
-        ttk.Label(outer, textvariable=self.status, wraplength=560, foreground="#444").grid(
-            sticky="w", padx=8, pady=(8, 0))
+        outer = tk.Frame(root, bg=W.BODY)
+        outer.grid(padx=W.px(18), pady=W.px(16))
+        self._build_link_row(outer)
+        left, right = tk.Frame(outer, bg=W.BODY), tk.Frame(outer, bg=W.BODY)
+        left.grid(row=1, column=0, sticky="n", pady=(W.px(12), 0))
+        right.grid(row=1, column=1, sticky="n", padx=(W.px(22), 0), pady=(W.px(16), 0))
+        self._build_pads(left)
+        self._build_now_playing(right)
+        self._build_video(right)
+        self._build_voice(right)
+        self._build_devices()
+        W.label(outer, textvariable=self.status, color=W.DIM, anchor="w", justify="left",
+                wraplength=W.px(self.LEFT_W + self.RIGHT_W)).grid(
+            row=2, column=0, columnspan=2, sticky="we", padx=W.px(5), pady=(W.px(12), 0))
 
+        self._links_changed(save=False)
         self.apply_devices()
         self.numpad = NumpadListener(lambda key: self.events.put(("key", key)))
         if self.numpad.error:
@@ -529,117 +542,140 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._tick()
 
-    @staticmethod
-    def _section(parent, title):
-        frm = ttk.LabelFrame(parent, text=title, padding=6)
-        frm.grid(sticky="we", pady=4)
-        return frm
-
-    def _build_player(self, parent):
-        frm = self._section(parent, "Play a video")
-        ttk.Label(frm, text="YouTube link").grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        self.url = ttk.Entry(frm, width=62)
-        self.url.grid(row=0, column=1, columnspan=2, sticky="we", padx=8, pady=4)
+    # ----- layout
+    def _build_link_row(self, parent):
+        row = tk.Frame(parent, bg=W.BODY)
+        row.grid(row=0, column=0, columnspan=2, sticky="we")
+        box = W.LinkBox(row, "Paste a YouTube link", 400)
+        box.pack(side="left", padx=(W.px(5), W.px(10)))
+        self.url = box.entry
         self.url.bind("<Return>", lambda e: self.on_play())
-        btns = ttk.Frame(frm)
-        btns.grid(row=1, column=0, columnspan=3, sticky="w", padx=8, pady=4)
-        ttk.Button(btns, text="Paste & Play", command=self.on_paste_play).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="▶ Play", command=self.on_play).pack(side="left", padx=6)
-        self.pause_btn = ttk.Button(btns, text="⏸ Pause", command=self.on_pause)
-        self.pause_btn.pack(side="left", padx=6)
-        ttk.Button(btns, text="■ Stop", command=self.on_stop).pack(side="left", padx=6)
-        ttk.Button(btns, text="★ Save link", command=self.on_save_link).pack(side="left", padx=6)
-        self.time_lbl = ttk.Label(btns, text="")
-        self.time_lbl.pack(side="left", padx=10)
-        self._slider(frm, 2, "Video volume in mic", "video_to_mic", 0.6)
-        self._slider(frm, 3, "Video volume for you", "video_to_ears", 0.6)
+        W.Button(row, "Paste & play", self.on_paste_play, 112, W.VIDEO).pack(side="left")
+        W.Button(row, "Play", self.on_play, 64).pack(side="left", padx=W.px(8))
+        W.Button(row, "Save", self.on_save_link, 64).pack(side="left")
+        W.Button(row, "Devices", self.show_devices, 84).pack(side="right")
 
-    def _build_links(self, parent):
-        frm = self._section(parent, "Saved links")
-        self.tree = ttk.Treeview(frm, columns=("key", "name"), show="headings", height=6, selectmode="browse")
-        self.tree.heading("key", text="Key")
-        self.tree.heading("name", text="Name", anchor="w")
-        self.tree.column("key", width=70, anchor="center", stretch=False)
-        self.tree.column("name", width=470)
-        self.tree.grid(row=0, column=0, sticky="we", padx=(8, 0), pady=4)
-        bar = ttk.Scrollbar(frm, command=self.tree.yview)
-        bar.grid(row=0, column=1, sticky="ns", pady=4)
-        self.tree.configure(yscrollcommand=bar.set)
-        self.tree.bind("<Double-1>", lambda e: self.tree.identify_row(e.y) and self.on_play_saved())
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_selected_key())
-
-        row = ttk.Frame(frm)
-        row.grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=4)
-        ttk.Button(row, text="▶ Play", command=self.on_play_saved).pack(side="left", padx=(0, 6))
-        ttk.Label(row, text="Numpad key").pack(side="left", padx=(10, 4))
-        self.key_cb = ttk.Combobox(row, values=["None", *NUMPAD.values()], state="readonly", width=8)
-        self.key_cb.pack(side="left")
-        self.key_cb.bind("<<ComboboxSelected>>", lambda e: self.on_set_key())
-        ttk.Button(row, text="Rename", command=self.on_rename).pack(side="left", padx=(16, 6))
-        ttk.Button(row, text="Remove", command=self.on_remove).pack(side="left")
+    def _build_pads(self, parent):
         self.keys_on = tk.BooleanVar(value=self.settings.get("keys_on", True))
-        ttk.Checkbutton(frm, text="Numpad keys on (they work in games too; press again to stop)",
-                        variable=self.keys_on).grid(row=2, column=0, columnspan=2, sticky="w", padx=8)
-        self._refresh_links()
+        self.pads = W.PadGrid(parent, self._pad_clicked, self._pad_menu, self._swap_keys)
+        self.pads.pack()
+        W.label(parent, "Click to play or stop. Drag to move. Right-click for more.", color=W.DIM).pack(
+            anchor="w", padx=W.px(5), pady=(W.px(6), 0))
+
+        # saved links that aren't on a key; hidden while there are none
+        self.spare = tk.Frame(parent, bg=W.BODY)
+        W.label(self.spare, "Not on a key", 13, "label").pack(anchor="w", pady=(W.px(10), W.px(4)))
+        inner = tk.Frame(self.spare, bg=W.SOCKET)
+        inner.pack(fill="x")
+        self.spare_list = tk.Listbox(inner, height=4, font=W.font(12), bg=W.SOCKET, fg=W.TEXT, bd=0,
+                                     highlightthickness=0, selectbackground=W.CAP_HOVER, selectforeground=W.TEXT,
+                                     activestyle="none", exportselection=False)
+        self.spare_list.pack(fill="x", padx=W.px(8), pady=W.px(6))
+        self.spare_list.bind("<Double-1>", lambda e: self._with_spare(e, self._toggle_link))
+        self.spare_list.bind("<Button-3>", lambda e: self._with_spare(
+            e, lambda link: self._link_menu(link, e.x_root, e.y_root)))
+
+    def _build_now_playing(self, parent):
+        self.now = W.label(parent, size=15, kind="bold", anchor="nw", justify="left", height=2)
+        self.now.pack(anchor="w", fill="x")
+        self.progress = W.Progress(parent, self.RIGHT_W)
+        self.progress.pack(pady=(W.px(8), W.px(8)))
+        row = tk.Frame(parent, bg=W.BODY)
+        row.pack(fill="x")
+        self.pause_btn = W.Button(row, "Pause", self.on_pause, 84)
+        self.pause_btn.pack(side="left")
+        self.stop_btn = W.Button(row, "Stop", self.on_stop, 64)
+        self.stop_btn.pack(side="left", padx=W.px(8))
+        self.time_lbl = W.label(row, size=14, kind="label", color=W.DIM)
+        self.time_lbl.pack(side="right")
+
+        head = tk.Frame(parent, bg=W.BODY)
+        head.pack(fill="x", pady=(W.px(16), W.px(5)))
+        W.label(head, "What your team hears").pack(side="left")
+        W.label(head, "Voice", 12, "bold", W.VOICE).pack(side="right")
+        W.label(head, "Video", 12, "bold", W.VIDEO).pack(side="right", padx=W.px(10))
+        self.scope = W.TeamScope(parent, self.RIGHT_W, 62)
+        self.scope.pack()
+
+    def _build_video(self, parent):
+        frm = tk.Frame(parent, bg=W.BODY)
+        frm.pack(pady=(W.px(14), 0))
+        self._slider(frm, "Video volume for teammates", "video_to_mic", 0.6, W.VIDEO)
+        self._slider(frm, "Video volume for you", "video_to_ears", 0.6, W.VIDEO)
 
     def _build_voice(self, parent):
-        frm = self._section(parent, "Your voice")
-        self._slider(frm, 0, "Your voice volume", "mic_gain", 1.0, maximum=8.0)
+        tk.Frame(parent, bg=W.LINE, height=1).pack(fill="x", pady=W.px(12))
+        self._slider(parent, "Your voice volume", "mic_gain", 1.0, W.VOICE, maximum=8.0)
 
         self.engine.gate_db = float(self.settings.get("gate_db", -50.0))
-        ttk.Label(frm, text="Mic pickup").grid(row=1, column=0, sticky="w", padx=8)
-        self.meter = tk.Canvas(frm, width=self.METER_W, height=self.METER_H, background="#ddd",
-                               highlightthickness=0, cursor="sb_h_double_arrow")
-        self.meter.grid(row=1, column=1, sticky="w", padx=8, pady=4)
-        self.meter_bar = self.meter.create_rectangle(0, 0, 0, self.METER_H, width=0)
-        self.meter_line = self.meter.create_line(0, 0, 0, self.METER_H, width=3)
-        for ev in ("<Button-1>", "<B1-Motion>"):
-            self.meter.bind(ev, self._drag_gate)
-        self.gate_lbl = ttk.Label(frm, width=12)
-        self.gate_lbl.grid(row=1, column=2, sticky="w")
-        ttk.Label(frm, foreground="#666", text="Drag the line: above your background noise, below your voice."
-                  ).grid(row=2, column=1, columnspan=2, sticky="w", padx=8)
+        head = tk.Frame(parent, bg=W.BODY)
+        head.pack(fill="x", pady=(W.px(8), W.px(3)))
+        W.label(head, "Mic pickup").pack(side="left")
+        self.gate_lbl = W.label(head, size=12, kind="bold")
+        self.gate_lbl.pack(side="right")
+        self.meter = W.GateMeter(parent, self.RIGHT_W, DB_FLOOR, self._drag_gate)
+        self.meter.pack()
 
-        row = ttk.Frame(frm)
-        row.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=4)
         self.gate_on = tk.BooleanVar(value=self.settings.get("gate_on", False))
-        ttk.Checkbutton(row, text="Block background noise", variable=self.gate_on,
-                        command=self._sync_toggles).pack(side="left")
-        self.learn_btn = ttk.Button(row, text="Set it for me", command=self.on_learn_noise)
-        self.learn_btn.pack(side="left", padx=12)
         self.hear = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row, text="Hear myself", variable=self.hear,
-                        command=self._sync_toggles).pack(side="left", padx=6)
         self.mic_on = tk.BooleanVar(value=self.settings.get("mic_enabled", True))
-        ttk.Checkbutton(row, text="Send my voice", variable=self.mic_on,
-                        command=self._sync_toggles).pack(side="left", padx=6)
+        row = tk.Frame(parent, bg=W.BODY)
+        row.pack(fill="x", pady=(W.px(10), 0))
+        W.Toggle(row, "Block background noise", self.gate_on, self._sync_toggles).pack(side="left")
+        self.learn_btn = W.Button(row, "Set it for me", self.on_learn_noise, 108)
+        self.learn_btn.pack(side="right")
+        row = tk.Frame(parent, bg=W.BODY)
+        row.pack(fill="x", pady=(W.px(8), 0))
+        W.Toggle(row, "Send my voice", self.mic_on, self._sync_toggles).pack(side="left")
+        W.Toggle(row, "Hear myself", self.hear, self._sync_toggles).pack(side="right")
         self._sync_toggles()
 
-        row = ttk.Frame(frm)
-        row.grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=4)
-        ttk.Label(row, text="Sent to game:   Voice").pack(side="left")
-        self.mic_meter = ttk.Progressbar(row, length=150, maximum=1.0)
-        self.mic_meter.pack(side="left", padx=(4, 16))
-        ttk.Label(row, text="Video").pack(side="left")
-        self.vid_meter = ttk.Progressbar(row, length=150, maximum=1.0)
-        self.vid_meter.pack(side="left", padx=4)
+    def _slider(self, parent, text, attr, default, color, maximum=1.0):
+        value = float(self.settings.get(attr, default))
+        setattr(self.engine, attr, value)
+        W.Slider(parent, text, value, maximum, color, self.RIGHT_W,
+                 lambda v: setattr(self.engine, attr, v)).pack()
 
-    def _build_devices(self, parent):
-        frm = self._section(parent, "Devices")
+    def _dialog(self, title):
+        win = tk.Toplevel(self.root, bg=W.BODY)
+        win.withdraw()
+        win.title(title)
+        win.resizable(False, False)
+        win.transient(self.root)
+        W.dark_title_bar(win)
+        frm = tk.Frame(win, bg=W.BODY)
+        frm.pack(padx=W.px(20), pady=W.px(18))
+        return win, frm
+
+    def _open_dialog(self, win):
+        self.root.update_idletasks()
+        win.geometry(f"+{self.root.winfo_rootx() + W.px(120)}+{self.root.winfo_rooty() + W.px(70)}")
+        win.deiconify()
+        win.focus_set()
+
+    def _build_devices(self):
+        self.devices_win, frm = self._dialog("Devices")
+        self.devices_win.protocol("WM_DELETE_WINDOW", self.devices_win.withdraw)
+        self.devices_win.bind("<Escape>", lambda e: self.devices_win.withdraw())
         self.ins = list_devices("in")
         self.outs = list_devices("out")
 
-        def box(row, label, devices):
-            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
-            cb = ttk.Combobox(frm, values=[n for _, n in devices], state="readonly", width=62)
-            cb.grid(row=row, column=1, padx=8, pady=3)
+        def box(text, devices):
+            W.label(frm, text).pack(anchor="w", pady=(0, W.px(4)))
+            cb = ttk.Combobox(frm, values=[n for _, n in devices], state="readonly", width=58, font=W.font(12))
+            cb.pack(pady=(0, W.px(14)))
             cb.bind("<<ComboboxSelected>>", lambda e: self.apply_devices())
             return cb
 
-        self.mic_cb = box(0, "Your real mic", self.ins)
-        self.cable_cb = box(1, "Virtual cable", self.outs)
-        self.mon_cb = box(2, "Your headphones", self.outs)
+        self.mic_cb = box("Your real mic", self.ins)
+        self.cable_cb = box("Virtual cable", self.outs)
+        self.mon_cb = box("Your headphones", self.outs)
+        W.label(frm, "In your game, set the microphone to CABLE Output.", color=W.DIM).pack(side="left")
+        W.Button(frm, "Done", self.devices_win.withdraw, 72, W.VIDEO).pack(side="right")
         self._pick_defaults()
+
+    def show_devices(self):
+        self._open_dialog(self.devices_win)
 
     # ----- settings
     def _load_settings(self):
@@ -696,50 +732,35 @@ class App:
         choose(self.mon_cb, out_names, self.settings.get("monitor"),
                lambda n: False, default_device("out"), self.outs)
 
-    def _slider(self, frm, row, label, attr, default, maximum=1.0):
-        val = float(self.settings.get(attr, default))
-        setattr(self.engine, attr, val)
-        ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
-        pct = ttk.Label(frm, width=12, text=f"{val:.0%}")
-        pct.grid(row=row, column=2, sticky="w")
-
-        def changed(v):
-            setattr(self.engine, attr, float(v))
-            pct.config(text=f"{float(v):.0%}")
-
-        ttk.Scale(frm, from_=0.0, to=maximum, value=val, length=330, command=changed).grid(
-            row=row, column=1, sticky="w", padx=8, pady=4)
-
     # ----- voice
     def _sync_toggles(self):
         self.engine.mic_enabled = self.mic_on.get()
         self.engine.gate_on = self.gate_on.get()
         self.engine.hear_myself = self.hear.get()
 
-    def _drag_gate(self, event):
-        x = min(max(event.x, 0), self.METER_W)
-        self.engine.gate_db = DB_FLOOR * (1 - x / self.METER_W)
+    def _drag_gate(self, db):
+        self.engine.gate_db = db
         self.gate_on.set(True)
         self._sync_toggles()
 
     def on_learn_noise(self):
         self.engine.noise_samples = []
-        self.learn_btn.state(["disabled"])
+        self.learn_btn.enable(False)
         self.status.set("Stay quiet for 3 seconds, and leave your background noise on…")
         self.root.after(3000, self._finish_learning)
 
     def _finish_learning(self):
         samples, self.engine.noise_samples = self.engine.noise_samples, None
-        self.learn_btn.state(["!disabled"])
+        self.learn_btn.enable(True)
         if len(samples) < 50:
-            self.status.set("No sound is coming from your mic. Check the 'Your real mic' box.")
+            self.status.set("No sound is coming from your mic. Click Devices and check 'Your real mic'.")
             return
         self.engine.gate_db = float(np.clip(np.percentile(samples, 95) + 8, -70, -15))
         self.gate_on.set(True)
         self._sync_toggles()
         self._save_settings()
-        self.status.set("Done. Talk normally: the bar should turn green. "
-                        "If your words get cut off, drag the line left.")
+        self.status.set("Done. Talk normally: the lights should turn green. "
+                        "If your words get cut off, drag the marker left.")
 
     # ----- devices
     def _idx(self, devices, name):
@@ -754,6 +775,7 @@ class App:
         mon = self._idx(self.outs, self.mon_cb.get())
         if cable is None:
             self.status.set("Pick your virtual cable (install VB-CABLE first if it isn't listed).")
+            self.show_devices()
             return
         if mon == cable:
             mon = None
@@ -762,6 +784,7 @@ class App:
             if "cable" not in self.cable_cb.get().lower():
                 self.status.set("Warning: the 'Virtual cable' box doesn't look like VB-CABLE. "
                                 "Install VB-CABLE and pick 'CABLE Input'.")
+                self.show_devices()
             elif not self.engine.playing:
                 self.status.set("Ready. In your game, set the microphone to 'CABLE Output'.")
             self._save_settings()
@@ -769,29 +792,26 @@ class App:
             self.status.set(f"Could not open audio device: {e}")
 
     # ----- saved links
-    def _selected(self):
-        sel = self.tree.selection()
-        if not sel:
-            self.status.set("Pick a saved link first.")
-            return None
-        return self.links[int(sel[0])]
+    def _links_changed(self, save=True):
+        spare = [l for l in self.links if not l["key"]]
+        self.spare_list.delete(0, "end")
+        for link in spare:
+            self.spare_list.insert("end", W.tidy(link["name"]))
+        self.spare_list.config(height=min(4, max(1, len(spare))))
+        if spare:
+            self.spare.pack(fill="x", padx=W.px(5))
+        else:
+            self.spare.pack_forget()
+        if save:
+            self._save_settings()
 
-    def _refresh_links(self, select=None):
-        self.tree.delete(*self.tree.get_children())
-        for i, link in enumerate(self.links):
-            self.tree.insert("", "end", iid=str(i), values=(link["key"], link["name"]))
-            if link is select:
-                self.tree.selection_set(str(i))
-                self.tree.see(str(i))
-        self._show_selected_key()
-
-    def _show_selected_key(self):
-        sel = self.tree.selection()
-        self.key_cb.set((self.links[int(sel[0])]["key"] or "None") if sel else "None")
-
-    def _links_changed(self, select=None):
-        self._refresh_links(select)
-        self._save_settings()
+    def _with_spare(self, event, action):
+        i = self.spare_list.nearest(event.y)
+        bounds = self.spare_list.bbox(i) if i >= 0 else None
+        if bounds and event.y < bounds[1] + bounds[3]:
+            self.spare_list.selection_clear(0, "end")
+            self.spare_list.selection_set(i)
+            action([l for l in self.links if not l["key"]][i])
 
     def _preload(self, urls):
         """Look videos up ahead of time, so saved links start right away."""
@@ -804,53 +824,131 @@ class App:
         if urls:
             threading.Thread(target=work, daemon=True).start()
 
-    def on_save_link(self):
-        url = self.url.get().strip()
-        if not url.startswith(("http://", "https://")):
-            self.status.set("Paste a YouTube link in the box first, then save it.")
-            return
+    def _on(self, key):
+        return next((l for l in self.links if l["key"] == key), None)
+
+    def _save_link(self, url, key=""):
+        """Save a link, or find it if it's already saved, and put it on `key` if given."""
         link = next((l for l in self.links if l["url"] == url), None)
         if link is None:
             link = {"name": url, "url": url, "key": ""}     # renamed once the title is known
             self.links.append(link)
             self._preload([url])
-        self._links_changed(link)
-        self.status.set("Saved. Pick a numpad key for it below the list.")
-
-    def on_set_key(self):
-        link = self._selected()
-        if link is None:
-            self.key_cb.set("None")
-            return
-        key = self.key_cb.get()
-        key = "" if key == "None" else key
-        for other in self.links:            # one link per key
-            if key and other["key"] == key:
-                other["key"] = ""
-        link["key"] = key
-        self._links_changed(link)
         if key:
-            self._preload([link["url"]])
-            self.status.set(f"{key} now plays: {link['name']}")
+            self._set_key(link, key)
+        self._links_changed()
+        return link
 
-    def on_rename(self):
-        link = self._selected()
+    def _set_key(self, link, key):
+        """Put a link on a key ("" for none). Whatever was there trades places with it."""
+        other = self._on(key) if key else None
+        if other and other is not link:
+            other["key"] = link["key"]
+        link["key"] = key
+        self._links_changed()
+        self._preload([link["url"]] if key else [])
+
+    def on_save_link(self):
+        url = self.url.get().strip()
+        if not url.startswith(("http://", "https://")):
+            self.status.set("Paste a YouTube link in the box first, then save it.")
+            return
+        link = self._save_link(url)
+        self.url.delete(0, "end")
+        self.status.set(f"Already saved on {link['key']}." if link["key"]
+                        else "Saved. Right-click it under the pads to put it on a key.")
+
+    def _fill_pad(self, key):
+        url = self.url.get().strip()
+        if not url:
+            try:
+                copied = self.root.clipboard_get().strip()
+            except tk.TclError:
+                copied = ""
+            url = copied if re.match(r"https?://([\w-]+\.)*(youtube\.com|youtu\.be)/\S+$", copied) else ""
+        if not url.startswith(("http://", "https://")):
+            self.status.set("Copy a YouTube link, then click an empty pad to put it there.")
+            return
+        self._save_link(url, key)
+        self.url.delete(0, "end")
+        self.status.set(f"Saved to {key}.")
+
+    def _swap_keys(self, source, target):
+        link = self._on(source)
         if link:
-            name = simpledialog.askstring("Rename", "New name:", initialvalue=link["name"], parent=self.root)
-            if name and name.strip():
-                link["name"] = name.strip()
-                self._links_changed(link)
+            self._set_key(link, target)
+            self.status.set(f"{target} now plays: {W.tidy(link['name'])}")
 
-    def on_remove(self):
-        link = self._selected()
-        if link and messagebox.askyesno("Remove link", f"Remove \"{link['name']}\"?", parent=self.root):
+    def _rename(self, link):
+        win, frm = self._dialog("Rename")
+        box = W.LinkBox(frm, "Name", 380)
+        box.entry.insert(0, link["name"])
+        box.entry.select_range(0, "end")
+        box.pack()
+
+        def save(event=None):
+            name = box.entry.get().strip()
+            if name and link in self.links:
+                link["name"] = name
+                self._links_changed()
+            win.destroy()
+        row = tk.Frame(frm, bg=W.BODY)
+        row.pack(anchor="e", pady=(W.px(12), 0))
+        W.Button(row, "Cancel", win.destroy, 76).pack(side="left", padx=W.px(8))
+        W.Button(row, "Save", save, 76, W.VIDEO).pack(side="left")
+        box.entry.bind("<Return>", save)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self._open_dialog(win)
+        box.entry.focus_set()
+
+    def _remove(self, link):
+        if messagebox.askyesno("Remove link", f"Remove \"{W.tidy(link['name'])}\"?", parent=self.root):
             self.links.remove(link)
             self._links_changed()
 
-    def on_play_saved(self):
-        link = self._selected()
+    def _link_menu(self, link, x, y):
+        menu = W.menu(self.root)
+        menu.add_command(label="Stop" if self._is_current(link) else "Play", command=lambda: self._toggle_link(link))
+        keys = W.menu(menu)
+        for key in NUMPAD.values():
+            holder = self._on(key)
+            keys.add_command(label=f"{key}   {W.tidy(holder['name'])[:32]}" if holder else key,
+                             state="disabled" if holder is link else "normal",
+                             command=lambda k=key: self._set_key(link, k))
+        menu.add_cascade(label="Put on key", menu=keys)
+        if link["key"]:
+            menu.add_command(label="Take off key", command=lambda: self._set_key(link, ""))
+        menu.add_command(label="Rename…", command=lambda: self._rename(link))
+        menu.add_separator()
+        menu.add_command(label="Remove…", command=lambda: self._remove(link))
+        menu.tk_popup(x, y)
+
+    # ----- pads
+    def _is_current(self, link):
+        current = self.engine.current
+        return current is not None and current.url == link["url"]
+
+    def _toggle_link(self, link):
+        if self._is_current(link):
+            self.on_stop()
+        else:
+            self.engine.play(link["url"])
+
+    def _pad_menu(self, name, x, y):
+        link = self._on(name)
         if link:
-            self._play(link["url"])
+            self._link_menu(link, x, y)
+
+    def _pad_clicked(self, name):
+        if name == "stop":
+            self.on_stop()
+        elif name == "lock":
+            self.keys_on.set(not self.keys_on.get())
+            self._save_settings()
+        elif self._on(name):
+            self._toggle_link(self._on(name))
+        else:
+            self._fill_pad(name)
 
     def _on_key(self, key):
         if not self.keys_on.get():
@@ -861,20 +959,29 @@ class App:
             focus = None
         if focus is not None and focus.winfo_class() in ("Entry", "TEntry"):
             return              # typing digits in this window
-        link = next((l for l in self.links if l["key"] == key), None)
-        if link is None:
-            return
-        current = self.engine.current
-        if current and current.url == link["url"]:
-            self.on_stop()
-        else:
-            self._play(link["url"])
+        link = self._on(key)
+        if link:
+            self.pads.press(key)
+            self._toggle_link(link)
+
+    def _draw_pads(self):
+        e = self.engine
+        active = e.current is not None
+        for key in NUMPAD.values():
+            link = self._on(key)
+            if link is None:
+                self.pads.show(key, "empty")
+                continue
+            mode, progress = "idle", 0.0
+            if self._is_current(link):
+                mode = "loading" if not e.playing else "paused" if e.paused else "playing"
+                progress = e.played_frames / SR / e.duration if e.playing and e.duration else 0.0
+            self.pads.show(key, mode, W.tidy(link["name"]), progress, e.video_level)
+        self.pads.show("lock", "idle" if self.keys_on.get() else "off",
+                       "Numpad keys on" if self.keys_on.get() else "Numpad keys off")
+        self.pads.show("stop", "idle" if active else "off", "Stop")
 
     # ----- buttons
-    def _play(self, url):
-        self.pause_btn.config(text="⏸ Pause")
-        self.engine.play(url)
-
     def on_paste_play(self):
         try:
             text = self.root.clipboard_get().strip()
@@ -890,19 +997,16 @@ class App:
         if not url:
             self.status.set("Paste a YouTube link first.")
             return
-        self._play(url)
+        self.engine.play(url)
 
     def on_stop(self):
         if self.engine.current:
             self.status.set("Stopped")
-        self.pause_btn.config(text="⏸ Pause")
         self.engine.stop()
 
     def on_pause(self):
-        if not self.engine.playing:
-            return
-        self.engine.paused = not self.engine.paused
-        self.pause_btn.config(text="▶ Resume" if self.engine.paused else "⏸ Pause")
+        if self.engine.playing:
+            self.engine.paused = not self.engine.paused
 
     # ----- 20 times a second
     def _handle_event(self, kind, *data):
@@ -915,18 +1019,26 @@ class App:
             for link in self.links:
                 if link["url"] == url and link["name"] == url:
                     link["name"] = title
-                    sel = self.tree.selection()
-                    self._links_changed(self.links[int(sel[0])] if sel else None)
+                    self._links_changed()
 
-    def _draw_meter(self):
+    def _draw_now_playing(self):
         e = self.engine
-        x = lambda db: self.METER_W * (1 - max(DB_FLOOR, min(0.0, db)) / DB_FLOOR)
-        self.meter.coords(self.meter_bar, 0, 0, x(e.mic_db), self.METER_H)
-        self.meter.itemconfig(self.meter_bar, fill="#3a3" if e.gate_open else "#999")
-        line = x(e.gate_db)
-        self.meter.coords(self.meter_line, line, 0, line, self.METER_H)
-        self.meter.itemconfig(self.meter_line, fill="#c00" if e.gate_on else "#aaa")
-        self.gate_lbl.config(text="" if not e.gate_on else "Sending" if e.gate_open else "Blocked")
+        current = e.current
+        if current is None:
+            name = "Nothing playing"
+        else:
+            link = next((l for l in self.links if l["url"] == current.url), None)
+            name = W.tidy(link["name"] if link else e.title if e.playing else current.url)
+        self.now.config(text=W.fit_text(name, 15, "bold", W.px(self.RIGHT_W), 2),
+                        fg=W.TEXT if current else W.DIM)
+        fmt = lambda s: f"{int(s // 60)}:{int(s % 60):02d}"
+        pos = e.played_frames / SR if e.playing else 0.0
+        self.progress.show(pos / e.duration if e.playing and e.duration else 0.0)
+        self.time_lbl.config(text="" if not current else "Loading" if not e.playing
+                             else f"{fmt(pos)} / {fmt(e.duration)}" if e.duration else fmt(pos))
+        self.pause_btn.config(text="Resume" if e.paused else "Pause")
+        self.pause_btn.enable(e.playing)
+        self.stop_btn.enable(current is not None)
 
     def _tick(self):
         while True:
@@ -936,18 +1048,19 @@ class App:
                 break
             self._handle_event(*event)
         e = self.engine
-        self._draw_meter()
-        self.mic_meter["value"] = min(1.0, e.mic_level) if e.mic_enabled else 0
-        self.vid_meter["value"] = min(1.0, e.video_level * e.video_to_mic)
-        if e.playing:
-            pos = e.played_frames / SR
-            fmt = lambda s: f"{int(s // 60)}:{int(s % 60):02d}"
-            self.time_lbl.config(text=f"{fmt(pos)} / {fmt(e.duration)}" if e.duration else fmt(pos))
-        else:
-            self.time_lbl.config(text="")
-        self.root.after(50, self._tick)
+        if self.root.state() != "iconic":       # draw nothing while minimized
+            self._draw_pads()
+            self._draw_now_playing()
+            self.meter.show(e.mic_db, e.gate_db, e.gate_on, e.gate_open)
+            self.gate_lbl.config(text="" if not e.gate_on else "Sending" if e.gate_open else "Blocked",
+                                 fg=W.VOICE if e.gate_open else W.DIM)
+            if self.ticks % 2 == 0:
+                self.scope.push(e.video_level * e.video_to_mic, e.mic_level if e.mic_enabled else 0.0)
+        self.ticks += 1
+        self.next_tick = self.root.after(50, self._tick)
 
     def on_close(self):
+        self.root.after_cancel(self.next_tick)
         self._save_settings()
         self.numpad.close()
         self.engine.stop()
@@ -956,11 +1069,11 @@ class App:
 
 
 def main():
+    root = W.make_root()
     if not shutil.which("ffmpeg"):
-        tk.Tk().withdraw()
-        messagebox.showerror("YouTube → Mic", "ffmpeg was not found on PATH.")
+        root.withdraw()
+        messagebox.showerror("Digital Sound Board", "ffmpeg was not found on PATH.")
         return
-    root = tk.Tk()
     App(root)
     root.mainloop()
 
